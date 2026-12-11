@@ -1,5 +1,6 @@
+import * as cloud from './cloud.js';
 import {readFile,normalize,money,date} from './imports.js';
-const KEY='gia-hue-books-v1';
+const legacyKey='gia-hue-books-v1';
 const pages={home:['◫','Tổng quan'],buy:['⇣','Hóa đơn mua'],sell:['⇡','Hóa đơn bán'],bank:['▤','Sao kê ngân hàng'],cash:['▣','Quỹ tiền mặt'],contracts:['▧','Hợp đồng'],costs:['◉','Chi phí'],ar:['≡','Công nợ']};
 const empty=()=>({invoices:[],moves:[],contracts:[],costs:[],accounts:[{id:'cash',name:'Tiền mặt',type:'cash',opening:0},{id:'bank',name:'Ngân hàng',type:'bank',opening:0}]});
 const $=s=>document.querySelector(s);
@@ -8,14 +9,35 @@ const fmt=x=>new Intl.NumberFormat('vi-VN').format(x||0)+' ₫';
 const today=()=>new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Ho_Chi_Minh'}).format(new Date());
 const uid=()=>crypto.randomUUID();
 let db=empty(), page='home', term='', month='', group='', currentForm, pickMode, timer;
-try{const saved=localStorage.getItem(KEY);if(saved)db=JSON.parse(saved);}catch{notify('Không đọc được dữ liệu đã lưu trong trình duyệt.');}
+let ready=false, role='', rev=0, busy=false;
 function notify(message){$('#notice').textContent=message;clearTimeout(timer);timer=setTimeout(()=>$('#notice').textContent='',6500);}
-function commit(change, message='Đã lưu.'){
-  const saved=localStorage.getItem(KEY);
-  if(saved&&saved!==JSON.stringify(db)){db=JSON.parse(saved);render();throw Error('Dữ liệu vừa được thay đổi ở tab khác. Mở lại thao tác và kiểm tra số dư.');}
-  const next=structuredClone(db);change(next);
-  try{localStorage.setItem(KEY,JSON.stringify(next));}catch{throw Error('Trình duyệt không còn chỗ lưu. Hãy sao lưu rồi thử lại.');}
-  db=next;render();notify(message);
+function accept(result){
+  role=result.role;
+  rev=result.revision;
+  db=result.state||empty();
+  ready=true;
+}
+async function commit(change,message='Đã lưu vào sổ chung.',restore=false){
+  if(!ready||role==='viewer')throw Error('Tài khoản này chỉ được xem sổ.');
+  if(busy)throw Error('Đang lưu thay đổi trước đó.');
+  const next=structuredClone(db);
+  change(next);
+  busy=true;
+  try{
+    rev=await cloud.rpc('gia_hue_save',{expected:rev,next_state:next,restore});
+    db=next;
+    render();
+    notify(message);
+  }catch(e){
+    if(e.code==='40001'){
+      accept(await cloud.rpc('gia_hue_read'));
+      render();
+      invoiceQueue.pending=null;
+      if($('#modal').open)$('#modal').close();
+      throw Error('Người khác vừa lưu trước m. Sổ đã được cập nhật. Mở lại bản ghi để sửa trên dữ liệu mới.');
+    }
+    throw e;
+  }finally{busy=false;}
 }
 const acc=id=>db.accounts.find(x=>x.id===id);
 const job=id=>db.contracts.find(x=>x.id===id);
@@ -36,17 +58,20 @@ function table(headers,rows,message='Chưa có dữ liệu.'){
 function panel(title,content,action=''){return '<article class="panel"><div class="panel-head"><h2>'+esc(title)+'</h2>'+action+'</div>'+content+'</article>';}
 function inMonth(r){return !month||r.date?.startsWith(month);}
 function show(r,fields){return inMonth(r)&&(!term||normalize(fields.join(' ')).includes(normalize(term)))&&(!group||[r.contract,r.from,r.to].includes(group));}
-function route(){const target=location.hash.slice(1);page=Object.hasOwn(pages,target)?target:'home';term=group='';render();}
+function route(){const target=location.hash.slice(1);page=Object.hasOwn(pages,target)?target:'home';term=group='';if(ready)render();}
 window.addEventListener('hashchange',route);
 function filters(type){
   const options=type==='accounts'?db.accounts.filter(x=>x.type===page):db.contracts;
   return '<div class="filters"><input id="search" type="search" placeholder="Tìm số chứng từ, tên, diễn giải" aria-label="Tìm kiếm" value="'+esc(term)+'"><input id="month" type="month" aria-label="Kỳ theo dõi" value="'+esc(month)+'">'+(options.length?'<select id="group" aria-label="Lọc theo danh mục"><option value="">'+(type==='accounts'?'Mọi tài khoản':'Mọi công trình')+'</option>'+options.map(x=>'<option value="'+esc(x.id)+'" '+(x.id===group?'selected':'')+'>'+esc(x.name)+'</option>').join('')+'</select>':'')+btn('Xóa bộ lọc','clear')+'</div>';
 }
 function render(){
+  $('#identity').textContent=cloud.email()+' · '+({owner:'Chủ sổ',editor:'Nhập liệu',viewer:'Chỉ xem'}[role]||'');
+  for(const button of document.querySelectorAll('[data-owner]'))button.hidden=role!=='owner';
   $('#nav').innerHTML=Object.entries(pages).map(([key,[icon,label]])=>'<a href="#'+key+'" '+(page===key?'aria-current="page"':'')+'><span aria-hidden="true">'+icon+'</span>'+label+'</a>').join('');
   $('#title').textContent=pages[page][1];
   const isInvoice=['buy','sell'].includes(page), isMoney=['bank','cash'].includes(page);
   $('#actions').innerHTML=page==='home'?btn('Nhập hóa đơn mua','import:buy')+btn('+ Thu / chi','new:move',true):page==='ar'?btn('Xuất CSV','export'):btn('Xuất CSV','export')+(isInvoice||page==='bank'?btn('Import tệp','import:'+page):'')+btn(isInvoice?'+ Hóa đơn':isMoney?'+ Giao dịch':page==='costs'?'+ Chi phí':'+ Hợp đồng','new:'+(isInvoice?'invoice':isMoney?'move':page==='costs'?'cost':'contract'),true);
+  if(role==='viewer')$('#actions').innerHTML=page==='home'?'':btn('Xuất CSV','export');
   $('#view').innerHTML=(page==='home'?dashboard():page==='ar'?filters('jobs')+debts():filters(isMoney?'accounts':'jobs')+'<div id="results">'+results()+'</div>');
 }
 function filteredInvoices(kind=page){return db.invoices.filter(x=>x.kind===kind&&show(x,[x.number,x.serial,x.party,x.tax,x.note,contractName(x.contract),...(x.lines||[]).map(l=>l.label)])).sort(byDate);}
@@ -103,14 +128,14 @@ function invoiceForm(row={}){
   const rows=(row.lines||[]).map(lineHtml).join('');
   form(row.id?'Chi tiết hóa đơn':'Nhập hóa đơn',
     select('kind','Loại hóa đơn',kind,[['buy','Mua vào'],['sell','Bán ra']])+field('date','Ngày hóa đơn',row.date||today(),'date',true)+field('serial','Ký hiệu',row.serial)+field('number','Số hóa đơn',row.number,'text',true)+field('party','Tên đối tác',row.party,'text',true)+field('tax','Mã số thuế đối tác',row.tax)+select('contract','Hợp đồng / công trình',row.contract,jobs())+field('due','Hạn thanh toán',row.due,'date')+field('note','Diễn giải',row.note,'text',false,true)+'<div class="wide"><div class="panel-head"><strong>Hàng hóa, dịch vụ</strong>'+btn('+ Dòng','addline')+'</div><div id="lines">'+rows+'</div></div>'+field('net','Trước thuế',row.net??'','number')+field('vat','Thuế GTGT',row.vat??'','number')+field('total','Tổng thanh toán',row.total??'','number',true)+btn('Cộng tiền hàng','calc-lines'),
-    (f,el)=>{
+    async(f,el)=>{
       const lines=getLines(el);
       const entry={...row,...f,lines,id:row.id||uid(),total:Number(f.total),net:f.net===''?Number(f.total)-Number(f.vat):Number(f.net),vat:Number(f.vat)};
       if(entry.total<=0||entry.net<0||Math.abs(entry.net+entry.vat-entry.total)>1)throw Error('Tổng thanh toán phải bằng tiền trước thuế cộng thuế GTGT.');
       if(entry.total<linked(entry.id))throw Error('Tổng hóa đơn thấp hơn số tiền đã thanh toán.');
       if(row.id&&row.kind!==entry.kind&&linked(row.id))throw Error('Gỡ thanh toán trước khi đổi loại hóa đơn.');
       if(db.invoices.some(x=>duplicateInvoice(x,entry)&&x.id!==entry.id))throw Error('Hóa đơn này đã có trong sổ.');
-      commit(d=>replace(d.invoices,entry));if(page!==entry.kind)location.hash=entry.kind;
+      await commit(d=>replace(d.invoices,entry));if(page!==entry.kind)location.hash=entry.kind;
     },(row.source?'<p class="muted">Nguồn: '+esc(row.source)+'</p>':'')+(row.warning?'<p class="warn">'+esc(row.warning)+'</p>':''),row.id?'delete:invoice:'+row.id:'');
 }
 function duplicateInvoice(a,b){
@@ -126,21 +151,21 @@ function getLines(el){return [...el.querySelectorAll('.rowline')].map(r=>{
 }).filter(x=>x.label);}
 function replace(rows,row){const i=rows.findIndex(x=>x.id===row.id);if(i===-1)rows.push(row);else rows[i]=row;}
 function contractForm(r={}){
-  form(r.id?'Sửa hợp đồng':'Thêm hợp đồng',field('code','Số hợp đồng',r.code,'text',true)+field('name','Tên công trình / hợp đồng',r.name,'text',true)+field('party','Khách hàng',r.party,'text',true)+field('amount','Giá trị hợp đồng',r.amount,'number',true)+field('date','Ngày ký',r.date||today(),'date',true)+field('due','Hạn hoàn thành',r.due,'date')+select('status','Trạng thái',r.status,[['Đang thực hiện','Đang thực hiện'],['Đã nghiệm thu','Đã nghiệm thu'],['Đã thanh lý','Đã thanh lý'],['Tạm dừng','Tạm dừng']])+field('note','Ghi chú',r.note,'text',false,true),(f)=>{
+  form(r.id?'Sửa hợp đồng':'Thêm hợp đồng',field('code','Số hợp đồng',r.code,'text',true)+field('name','Tên công trình / hợp đồng',r.name,'text',true)+field('party','Khách hàng',r.party,'text',true)+field('amount','Giá trị hợp đồng',r.amount,'number',true)+field('date','Ngày ký',r.date||today(),'date',true)+field('due','Hạn hoàn thành',r.due,'date')+select('status','Trạng thái',r.status,[['Đang thực hiện','Đang thực hiện'],['Đã nghiệm thu','Đã nghiệm thu'],['Đã thanh lý','Đã thanh lý'],['Tạm dừng','Tạm dừng']])+field('note','Ghi chú',r.note,'text',false,true),async(f)=>{
     if(db.contracts.some(x=>x.id!==r.id&&normalize(x.code)===normalize(f.code)))throw Error('Số hợp đồng đã tồn tại.');
     if(f.due&&f.due<f.date)throw Error('Hạn hoàn thành phải từ ngày ký.');
-    commit(d=>replace(d.contracts,{...f,id:r.id||uid(),amount:Number(f.amount)}));
+    await commit(d=>replace(d.contracts,{...f,id:r.id||uid(),amount:Number(f.amount)}));
   },'',r.id?'delete:contract:'+r.id:'');
 }
 function costForm(r={}){
-  form(r.id?'Sửa chi phí':'Ghi chi phí ngoài hóa đơn',field('date','Ngày chứng từ',r.date||today(),'date',true)+field('ref','Số chứng từ',r.ref)+field('party','Người nhận / nhà cung cấp',r.party)+select('contract','Công trình',r.contract,jobs())+select('category','Nhóm chi phí',r.category,['Vật tư','Nhân công','Vận chuyển','Thuê ngoài','Chi phí chung','Khác'].map(x=>[x,x]))+field('amount','Số tiền',r.amount,'number',true)+field('note','Diễn giải',r.note,'text',true,true),(f)=>{
+  form(r.id?'Sửa chi phí':'Ghi chi phí ngoài hóa đơn',field('date','Ngày chứng từ',r.date||today(),'date',true)+field('ref','Số chứng từ',r.ref)+field('party','Người nhận / nhà cung cấp',r.party)+select('contract','Công trình',r.contract,jobs())+select('category','Nhóm chi phí',r.category,['Vật tư','Nhân công','Vận chuyển','Thuê ngoài','Chi phí chung','Khác'].map(x=>[x,x]))+field('amount','Số tiền',r.amount,'number',true)+field('note','Diễn giải',r.note,'text',true,true),async(f)=>{
     if(Number(f.amount)<=0||Number(f.amount)<linked(r.id,'cost'))throw Error('Số tiền phải dương và không thấp hơn khoản đã chi.');
-    commit(d=>replace(d.costs,{...f,id:r.id||uid(),amount:Number(f.amount)}));
+    await commit(d=>replace(d.costs,{...f,id:r.id||uid(),amount:Number(f.amount)}));
   },'',r.id?'delete:cost:'+r.id:'');
 }
 function accountForm(r={}){
-  form(r.id?'Sửa tài khoản':'Thêm tài khoản ngân hàng',field('name','Tên tài khoản / ngân hàng',r.name,'text',true)+field('opening','Số dư đầu kỳ',r.opening??0,'number',true),(f)=>{
-    commit(d=>replace(d.accounts,{id:r.id||uid(),type:r.type||'bank',name:f.name,opening:Number(f.opening)}));
+  form(r.id?'Sửa tài khoản':'Thêm tài khoản ngân hàng',field('name','Tên tài khoản / ngân hàng',r.name,'text',true)+field('opening','Số dư đầu kỳ',r.opening??0,'number',true),async(f)=>{
+    await commit(d=>replace(d.accounts,{id:r.id||uid(),type:r.type||'bank',name:f.name,opening:Number(f.opening)}));
   },'<p class="muted">Số dư ngay trước giao dịch đầu tiên được nhập vào tài khoản này.</p>');
 }
 const linkOptions=()=>[['','Chưa đối chiếu'],...db.invoices.map(x=>['invoice:'+x.id,(x.kind==='buy'?'Chi HĐ ':'Thu HĐ ')+x.number+' · '+x.party+' · '+fmt(Math.max(0,x.total-linked(x.id)))]),...db.costs.map(x=>['cost:'+x.id,'Chi phí · '+x.note])];
@@ -155,11 +180,11 @@ function moveForm(r={}){
     select('to','Vào tài khoản',r.to||(type==='transfer'?'':fallback),accounts())+
     select('link','Đối chiếu với chứng từ',r.link,linkOptions())+
     field('party','Đối tác',r.party)+field('note','Diễn giải',r.note,'text',true,true),
-    (f)=>{
+    async(f)=>{
       const m={...r,...f,id:r.id||uid(),amount:Number(f.amount),from:f.type==='in'?'':f.from,to:f.type==='out'?'':f.to};
       checkMove(m,f.type);
       if(m.ref&&db.moves.some(x=>x.id!==m.id&&sameMove(x,m)))throw Error('Mã giao dịch đã được ghi cho tài khoản này.');
-      commit(d=>replace(d.moves,m));
+      await commit(d=>replace(d.moves,m));
     },'',r.id?'delete:move:'+r.id:'');
   moveFields();
 }
@@ -267,7 +292,7 @@ function mapGrid(payload,mode,account,index=0,headerIndex){
   if(!rows.length)throw Error('Sheet này không có dữ liệu.');
   const labels=bank?{date:'Ngày',ref:'Mã giao dịch',note:'Diễn giải',in:'Tiền vào',out:'Tiền ra',signed:'Số tiền có dấu (+ thu, − chi)'}:{date:'Ngày',serial:'Ký hiệu',number:'Số hóa đơn',party:'Đối tác',tax:'MST đối tác',note:'Diễn giải / mặt hàng',qty:'Số lượng',price:'Đơn giá',net:'Tiền trước thuế',vat:'Thuế GTGT (số tiền)',total:'Tổng thanh toán'};
   const choices=[['','— Không chọn —'],...Array.from({length:Math.max(...rows.slice(0,Math.min(rows.length,ri+15)).map(x=>x.length),1)},(_,i)=>[String(i),(i+1)+' · '+(headers[i]??'Cột trống')])];
-  form('Chọn cột · '+payload.name,select('sheet','Sheet',String(index),payload.sheets.map((s,i)=>[String(i),s.name]))+field('header','Dòng tiêu đề',ri+1,'number',true)+Object.entries(labels).map(([k,l])=>select(k,l,String(find(headers,k)),choices)).join(''),(f)=>{
+  form('Chọn cột · '+payload.name,select('sheet','Sheet',String(index),payload.sheets.map((s,i)=>[String(i),s.name]))+field('header','Dòng tiêu đề',ri+1,'number',true)+Object.entries(labels).map(([k,l])=>select(k,l,String(find(headers,k)),choices)).join(''),async(f)=>{
     if(!f.date||(bank?(!f.in&&!f.out&&!f.signed):(!f.number||!f.party||(!f.net&&!f.total))))throw Error('Chọn cột ngày và các trường bắt buộc của giao dịch / hóa đơn.');
     const col=(row,key)=>f[key]===''?'':row[Number(f[key])]??'';
     const accepted=[], rejected=[];
@@ -305,9 +330,9 @@ function previewImport(rows,rejected,mode){
     else unique.push(r);
   }
   const err='<p class="muted">'+unique.length+' bản ghi mới · '+skipped.length+' bản ghi trùng</p>'+(rejected.length?'<p class="warn">Bỏ qua '+rejected.length+' dòng thiếu dữ liệu hoặc sai định dạng: '+esc(rejected.slice(0,25).join(', '))+'</p>':'');
-  form('Kiểm tra trước khi nhập','<div class="wide">'+table(['Ngày',bank?'Mã':'Hóa đơn','Diễn giải',bank?'Chiều':'Đối tác','Số tiền'],unique.map(x=>cell(x.date)+cell(x.number||x.ref)+cell(x.note)+cell(bank?(x.from?'Chi':'Thu'):x.party)+amountCell(x.total??x.amount)))+'</div>',()=>{
+  form('Kiểm tra trước khi nhập','<div class="wide">'+table(['Ngày',bank?'Mã':'Hóa đơn','Diễn giải',bank?'Chiều':'Đối tác','Số tiền'],unique.map(x=>cell(x.date)+cell(x.number||x.ref)+cell(x.note)+cell(bank?(x.from?'Chi':'Thu'):x.party)+amountCell(x.total??x.amount)))+'</div>',async()=>{
     if(!unique.length)throw Error('Không có bản ghi mới để lưu.');
-    commit(d=>(bank?d.moves:d.invoices).push(...unique),'Đã nhập '+unique.length+' bản ghi.');location.hash=mode;
+    await commit(d=>(bank?d.moves:d.invoices).push(...unique),'Đã nhập '+unique.length+' bản ghi.');location.hash=mode;
   },err);
 }
 function validBackup(data){
@@ -331,7 +356,7 @@ $('#picker').addEventListener('change',async e=>{
   try{
     const payload=JSON.parse(await file.text());
     if(!validBackup(payload))throw Error('File sao lưu không hợp lệ.');
-    form('Khôi phục bản sao','<p class="wide warn">Bản sao này sẽ thay thế dữ liệu hiện tại trên trình duyệt này.</p>',()=>commit(d=>Object.assign(d,payload),'Đã khôi phục bản sao.'));
+    form('Khôi phục bản sao','<p class="wide warn">Bản sao này sẽ thay thế dữ liệu đang có trong sổ chung.</p>',()=>commit(d=>Object.assign(d,payload),'Đã khôi phục vào sổ chung.',true));
   }catch(e){notify(e.message);}
 });
 $('#modal').addEventListener('submit',async e=>{
@@ -367,13 +392,30 @@ document.addEventListener('input',e=>{
     }else $('#results').innerHTML=results();
   }
 });
-document.addEventListener('click',e=>{
+document.addEventListener('click',async e=>{
   const b=e.target.closest('[data-action]');
   if(!b)return;
   const [action,type,id]=b.dataset.action.split(':');
   const forms={invoice:invoiceForm,move:moveForm,contract:contractForm,cost:costForm,account:accountForm};
   const collections={invoice:'invoices',move:'moves',contract:'contracts',cost:'costs',account:'accounts'};
   try{
+    if(action==='login'){await cloud.login();return;}
+    if(action==='logout'){await cloud.logout();return;}
+    if(!ready)return;
+    if(role==='viewer'&&['new','edit','pay','delete','import','restore','shop-tax','legacy'].includes(action)){
+      notify('Tài khoản này có quyền xem và xuất dữ liệu.');return;
+    }
+    if(action==='members'){await members();return;}
+    if(action==='activity'){await activity();return;}
+    if(action==='legacy'){
+      if(role!=='owner')throw Error('Chỉ chủ sổ được chuyển số liệu cũ.');
+      const raw=localStorage.getItem(legacyKey);
+      if(!raw)throw Error('Không thấy dữ liệu cũ ở trình duyệt và địa chỉ web này. Dùng Khôi phục bản sao nếu m có file JSON.');
+      const old=JSON.parse(raw);
+      if(!validBackup(old))throw Error('Không đọc được dữ liệu cũ.');
+      form('Chuyển dữ liệu cũ','<p class="wide warn">Thay thế sổ chung bằng dữ liệu cũ đang lưu trên trình duyệt này?</p>',()=>commit(d=>Object.assign(d,old),'Đã chuyển dữ liệu vào sổ chung.',true));
+      return;
+    }
     if(action==='new')forms[type]();
     if(action==='edit')forms[type](db[collections[type]].find(x=>x.id===id));
     if(action==='pay')pay(type,id);
@@ -402,9 +444,9 @@ document.addEventListener('click',e=>{
       if(src.invoice)invoiceForm(toInvoice(src,q.mode,src.name));else mapGrid(src,q.mode);
     }
     if(action==='shop-tax'){
-      form('Mã số thuế hộ kinh doanh',field('tax','Mã số thuế',db.shopTax||''),(f)=>{
+      form('Mã số thuế hộ kinh doanh',field('tax','Mã số thuế',db.shopTax||''),async(f)=>{
         if(f.tax&&!/^\d{10,14}$/.test(f.tax))throw Error('Nhập mã số thuế bằng 10–14 chữ số.');
-        commit(d=>d.shopTax=f.tax);
+        await commit(d=>d.shopTax=f.tax);
       },'<p class="muted">Dùng để kiểm tra chiều mua / bán khi nhập hóa đơn.</p>');
     }
     if(action==='backup')download('So_sach_Gia_Hue_'+today()+'.json',JSON.stringify(db,null,2),'application/json');
@@ -412,4 +454,54 @@ document.addEventListener('click',e=>{
   }catch(e){notify(e.message);}
 });
 $('#modal').addEventListener('cancel',()=>{invoiceQueue.pending=null;});
-route();
+async function members(){
+  const rows=await cloud.rpc('gia_hue_members');
+  const labels={owner:'Chủ sổ',editor:'Nhập liệu',viewer:'Chỉ xem'};
+  form('Thành viên',field('email','Email Google','','email',true)+
+    select('role','Quyền','editor',[['editor','Nhập liệu'],['viewer','Chỉ xem'],['remove','Thu hồi quyền']]),
+    async f=>{
+      await cloud.rpc('gia_hue_member',{member_email:f.email,new_role:f.role==='remove'?null:f.role});
+      notify('Đã cập nhật quyền.');
+      await members();return false;
+    },'<p class="muted">Sau khi được cấp quyền, thành viên mở cùng link và tự đăng nhập Google.</p>'+
+    table(['Email','Quyền'],rows.map(x=>cell(x.email)+cell(labels[x.role]))));
+}
+async function activity(){
+  const rows=await cloud.rpc('gia_hue_activity');
+  const kinds={invoices:'Hóa đơn',moves:'Thu chi',contracts:'Hợp đồng',costs:'Chi phí',accounts:'Tài khoản'};
+  const describe=x=>({invoices:doc, moves:id=>db.moves.find(m=>m.id===id),contracts:job,costs:expense,accounts:acc}[x.kind]?.(x.record_id));
+  $('#modal-body').innerHTML='<div class="panel-head"><h2>Lịch sử thay đổi</h2>'+btn('Đóng','close')+'</div>'+
+    table(['Thời gian','Thành viên','Thao tác','Bản ghi'],rows.map(x=>{
+      const r=describe(x);
+      return cell(new Date(x.at).toLocaleString('vi-VN'))+cell(x.actor)+cell(x.action)+cell(kinds[x.kind]+' · '+(r?.number||r?.code||r?.ref||r?.name||r?.note||x.record_id));
+    }));
+  currentForm=undefined;
+  $('#modal').showModal();
+}
+function gate(message,signedIn=false){
+  $('.layout').hidden=true;
+  $('#gate').hidden=false;
+  $('#gate').innerHTML='<article class="panel"><h1>Sổ sách Gia Huệ</h1><p>'+esc(message)+'</p>'+
+    btn(signedIn?'Đổi tài khoản':'Đăng nhập bằng Google',signedIn?'logout':'login',true)+'</article>';
+}
+async function boot(){
+  try{
+    if(!await cloud.init()){gate('Đăng nhập bằng tài khoản Google đã được cấp quyền.');return;}
+    accept(await cloud.rpc('gia_hue_read'));
+    $('.layout').hidden=false;
+    $('#gate').hidden=true;
+    route();
+    setInterval(async()=>{
+      if(!ready||busy||$('#modal').open||document.hidden)return;
+      try{
+        const data=await cloud.rpc('gia_hue_read');
+        if(busy||$('#modal').open||data.revision<rev)return;
+        if(data.revision!==rev||data.role!==role){accept(data);render();}
+      }catch(e){
+        if(e.status===401||e.status===403){ready=false;db=empty();gate(e.message,true);}
+      }
+    },10000);
+  }catch(e){gate(e.message,Boolean(cloud.email()));}
+}
+boot();
+
