@@ -50,6 +50,28 @@ const byDate=(a,b)=>b.date.localeCompare(a.date);
 const contractName=id=>job(id)?.name||'Chi phí chung / chưa gán';
 const tag=text=>'<span class="tag">'+esc(text)+'</span>';
 const btn=(text,action,primary=false)=>'<button type="button" data-action="'+esc(action)+'"'+(primary?' class="primary"':'')+'>'+esc(text)+'</button>';
+const canDelete=()=>role==='owner'||role==='editor';
+const deleteButton=(type,id)=>canDelete()?' '+btn('Xóa','delete:'+type+':'+id):'';
+const deleteRecords={
+  invoice:{collection:'invoices',label:'hóa đơn',name:r=>[r.serial,r.number].filter(Boolean).join(' / '),blocked:id=>db.moves.some(m=>m.link==='invoice:'+id)},
+  contract:{collection:'contracts',label:'hợp đồng',name:r=>[r.code,r.name].filter(Boolean).join(' · '),blocked:id=>[...db.invoices,...db.costs].some(r=>r.contract===id)},
+  cost:{collection:'costs',label:'chi phí',name:r=>r.note||r.ref,blocked:id=>db.moves.some(m=>m.link==='cost:'+id)},
+  move:{collection:'moves',label:'giao dịch',name:r=>r.note||r.ref,blocked:()=>false}
+};
+function confirmDelete(type,id){
+  if(!canDelete())throw Error('Tài khoản này chỉ có quyền xem.');
+  const item=Object.hasOwn(deleteRecords,type)?deleteRecords[type]:null;
+  const row=item&&db[item.collection].find(record=>record.id===id);
+  if(!row)throw Error('Bản ghi này không còn trong sổ.');
+  if(item.blocked(id))throw Error('Gỡ liên kết với các chứng từ hoặc giao dịch liên quan trước khi xóa.');
+  const name=item.name(row);
+  const description=name?' <strong>'+esc(name)+'</strong>':'';
+  const consequence=type==='move'?' Số dư và các khoản thanh toán liên quan sẽ được tính lại.':'';
+  form('Xác nhận xóa '+item.label,
+    '<p class="wide warn">Xóa '+item.label+description+' khỏi sổ chung?'+consequence+'</p>',
+    ()=>commit(next=>{next[item.collection]=next[item.collection].filter(record=>record.id!==id);},'Đã xóa '+item.label+' khỏi sổ chung.'),
+    '', '', 'Xác nhận xóa');
+}
 const cell=(x)=>'<td>'+esc(x)+'</td>';
 const amountCell=x=>'<td class="money">'+fmt(x)+'</td>';
 function table(headers,rows,message='Chưa có dữ liệu.'){
@@ -83,19 +105,19 @@ function debts(){
   return '<div class="cards">'+card('Phải thu',fmt(sum(rows.filter(x=>x.kind==='sell'),x=>x.total-linked(x.id))))+card('Phải trả',fmt(sum(rows.filter(x=>x.kind==='buy'),x=>x.total-linked(x.id))))+'</div>'+panel('Hóa đơn còn số dư',table(['Hạn thanh toán','Chứng từ','Đối tác','Loại','Đã thanh toán','Còn lại',''],rows.map(x=>cell(x.due||'—')+cell(x.number)+cell(x.party)+cell(x.kind==='buy'?'Phải trả':'Phải thu')+amountCell(linked(x.id))+amountCell(x.total-linked(x.id))+'<td>'+btn('Ghi thanh toán','pay:invoice:'+x.id)+'</td>')));
 }
 function results(){
-  if(['buy','sell'].includes(page))return panel('Danh sách hóa đơn',table(['Ngày','Ký hiệu / Số','Đối tác','Diễn giải','Công trình','Tổng tiền','Còn lại',''],filteredInvoices().map(x=>cell(x.date)+cell([x.serial,x.number].filter(Boolean).join(' / '))+cell(x.party)+cell(x.note)+cell(x.contract?contractName(x.contract):'—')+amountCell(x.total)+amountCell(x.total-linked(x.id))+'<td>'+btn('Mở','edit:invoice:'+x.id)+' '+(x.total>linked(x.id)?btn('Thanh toán','pay:invoice:'+x.id):'')+'</td>'),'Nhập tay hoặc import XML, PDF hay bảng Excel.'));
+  if(['buy','sell'].includes(page))return panel('Danh sách hóa đơn',table(['Ngày','Ký hiệu / Số','Đối tác','Diễn giải','Công trình','Tổng tiền','Còn lại',''],filteredInvoices().map(x=>cell(x.date)+cell([x.serial,x.number].filter(Boolean).join(' / '))+cell(x.party)+cell(x.note)+cell(x.contract?contractName(x.contract):'—')+amountCell(x.total)+amountCell(x.total-linked(x.id))+'<td>'+btn('Mở','edit:invoice:'+x.id)+deleteButton('invoice',x.id)+' '+(x.total>linked(x.id)?btn('Thanh toán','pay:invoice:'+x.id):'')+'</td>'),'Nhập tay hoặc import XML, PDF hay bảng Excel.'));
   if(['bank','cash'].includes(page)){
     const rows=filteredMoves();
     return '<div class="cards">'+db.accounts.filter(a=>a.type===page&&(!group||group===a.id)).map(a=>card(a.name,fmt(balance(a,month)))).join('')+'</div>'+panel('Tài khoản và số dư đầu kỳ',table(['Tên','Số dư đầu kỳ',''],db.accounts.filter(a=>a.type===page).map(a=>cell(a.name)+amountCell(a.opening)+'<td>'+btn('Sửa','edit:account:'+a.id)+'</td>')),page==='bank'?btn('+ Tài khoản','new:account'):'')+panel('Giao dịch',table(['Ngày','Mã giao dịch','Diễn giải','Thu vào','Chi ra','Liên kết',''],rows.map(m=>{
       const includes=id=>acc(id)?.type===page&&(!group||group===id);
-      return cell(m.date)+cell(m.ref)+cell(m.note)+amountCell(includes(m.to)?m.amount:0)+amountCell(includes(m.from)?m.amount:0)+cell(linkLabel(m.link)||(m.from&&m.to?'Chuyển nội bộ':'Chưa đối chiếu'))+'<td>'+btn('Mở / đối chiếu','edit:move:'+m.id)+'</td>';
+      return cell(m.date)+cell(m.ref)+cell(m.note)+amountCell(includes(m.to)?m.amount:0)+amountCell(includes(m.from)?m.amount:0)+cell(linkLabel(m.link)||(m.from&&m.to?'Chuyển nội bộ':'Chưa đối chiếu'))+'<td>'+btn('Mở / đối chiếu','edit:move:'+m.id)+deleteButton('move',m.id)+'</td>';
     })));
   }
-  if(page==='contracts')return panel('Công trình và hợp đồng',table(['Số hợp đồng','Tên công trình','Khách hàng','Hạn hoàn thành','Trạng thái','Giá trị hợp đồng','Đã thu',''],filteredContracts().map(x=>cell(x.code)+cell(x.name)+cell(x.party)+cell(x.due)+'<td>'+tag(x.status)+'</td>'+amountCell(x.amount)+amountCell(sum(db.invoices.filter(i=>i.kind==='sell'&&i.contract===x.id),i=>linked(i.id)))+'<td>'+btn('Mở','edit:contract:'+x.id)+'</td>')));
+  if(page==='contracts')return panel('Công trình và hợp đồng',table(['Số hợp đồng','Tên công trình','Khách hàng','Hạn hoàn thành','Trạng thái','Giá trị hợp đồng','Đã thu',''],filteredContracts().map(x=>cell(x.code)+cell(x.name)+cell(x.party)+cell(x.due)+'<td>'+tag(x.status)+'</td>'+amountCell(x.amount)+amountCell(sum(db.invoices.filter(i=>i.kind==='sell'&&i.contract===x.id),i=>linked(i.id)))+'<td>'+btn('Mở','edit:contract:'+x.id)+deleteButton('contract',x.id)+'</td>')));
   if(page==='costs'){
     const invoices=filteredInvoices('buy');
-    const items=filteredCosts().map(x=>cell(x.date)+cell(x.ref)+cell(x.note)+cell(x.category)+cell(contractName(x.contract))+amountCell(x.amount)+amountCell(linked(x.id,'cost'))+'<td>'+btn('Mở','edit:cost:'+x.id)+' '+(x.amount>linked(x.id,'cost')?btn('Chi tiền','pay:cost:'+x.id):'')+'</td>');
-    return '<div class="cards">'+card('Chi phí ngoài hóa đơn',fmt(sum(filteredCosts(),x=>x.amount)))+card('Hóa đơn mua',fmt(sum(invoices,x=>x.total)))+'</div>'+panel('Chi phí ngoài hóa đơn',table(['Ngày','Chứng từ','Diễn giải','Nhóm','Công trình','Số tiền','Đã chi',''],items),'')+panel('Chi phí từ hóa đơn mua',table(['Ngày','Hóa đơn','Nhà cung cấp','Công trình','Tổng tiền',''],invoices.map(x=>cell(x.date)+cell(x.number)+cell(x.party)+cell(contractName(x.contract))+amountCell(x.total)+'<td>'+btn('Mở hóa đơn','edit:invoice:'+x.id)+'</td>')));
+    const items=filteredCosts().map(x=>cell(x.date)+cell(x.ref)+cell(x.note)+cell(x.category)+cell(contractName(x.contract))+amountCell(x.amount)+amountCell(linked(x.id,'cost'))+'<td>'+btn('Mở','edit:cost:'+x.id)+deleteButton('cost',x.id)+' '+(x.amount>linked(x.id,'cost')?btn('Chi tiền','pay:cost:'+x.id):'')+'</td>');
+    return '<div class="cards">'+card('Chi phí ngoài hóa đơn',fmt(sum(filteredCosts(),x=>x.amount)))+card('Hóa đơn mua',fmt(sum(invoices,x=>x.total)))+'</div>'+panel('Chi phí ngoài hóa đơn',table(['Ngày','Chứng từ','Diễn giải','Nhóm','Công trình','Số tiền','Đã chi',''],items),'')+panel('Chi phí từ hóa đơn mua',table(['Ngày','Hóa đơn','Nhà cung cấp','Công trình','Tổng tiền',''],invoices.map(x=>cell(x.date)+cell(x.number)+cell(x.party)+cell(contractName(x.contract))+amountCell(x.total)+'<td>'+btn('Mở hóa đơn','edit:invoice:'+x.id)+deleteButton('invoice',x.id)+'</td>')));
   }
   return '';
 }
@@ -117,9 +139,9 @@ const select=(name,label,value,options)=>'<label>'+esc(label)+'<select name="'+n
 const options=(rows,label='name')=>rows.map(x=>[x.id,x[label]]);
 const jobs=()=>[['','Chưa gán'],...options(db.contracts)];
 const accounts=()=>[['','Chọn tài khoản'],...options(db.accounts)];
-function form(title,body,save,extra='',deleteAction=''){
+function form(title,body,save,extra='',deleteAction='',submitLabel='Lưu'){
   currentForm=save;
-  $('#modal-body').innerHTML='<div class="panel-head"><h2>'+esc(title)+'</h2>'+btn('Đóng','close')+'</div>'+extra+'<form id="editor"><div class="form-grid">'+body+'</div><div class="buttons form-actions">'+(deleteAction?btn('Xóa',deleteAction):'')+btn('Hủy','close')+'<button class="primary" type="submit">Lưu</button></div></form>';
+  $('#modal-body').innerHTML='<div class="panel-head"><h2>'+esc(title)+'</h2>'+btn('Đóng','close')+'</div>'+extra+'<form id="editor"><div class="form-grid">'+body+'</div><div class="buttons form-actions">'+(deleteAction?btn('Xóa',deleteAction):'')+btn('Hủy','close')+'<button class="primary" type="submit">'+esc(submitLabel)+'</button></div></form>';
   if(!$('#modal').open)$('#modal').showModal();
 }
 const idDate=(v)=>date(v)||today();
@@ -424,10 +446,7 @@ document.addEventListener('click',async e=>{
       if(q?.active!==undefined){invoiceQueue(q.sources,q.mode,q.errors);return;}
       invoiceQueue.pending=null;$('#modal').close();
     }
-    if(action==='delete'){
-      if((type==='invoice'&&linked(id))||(type==='cost'&&linked(id,'cost'))||(type==='contract'&&[...db.invoices,...db.costs].some(x=>x.contract===id)))throw Error('Cần gỡ các chứng từ liên kết trước khi xóa.');
-      form('Xác nhận xóa','<p class="wide warn">Xóa bản ghi này khỏi sổ?</p>',()=>commit(d=>d[collections[type]]=d[collections[type]].filter(x=>x.id!==id),'Đã xóa bản ghi.'));
-    }
+    if(action==='delete')confirmDelete(type,id);
     if(action==='addline')$('#lines').insertAdjacentHTML('beforeend',lineHtml());
     if(action==='remove-line')b.closest('.rowline').remove();
     if(action==='calc-lines'){
